@@ -1,0 +1,282 @@
+import { execFileSync } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+
+const defaultAssociations = 'OWNER,MEMBER,COLLABORATOR';
+const providers = {
+  claude: { prefix: 'BUG_RCA_CLAUDE', url: 'https://api.anthropic.com' },
+  codex: { prefix: 'BUG_RCA_OPENAI', url: 'https://api.openai.com/v1' },
+};
+
+export function input(env, name, fallback = '') {
+  return (
+    env['INPUT_' + name.toUpperCase().replaceAll('-', '_')]?.trim() ||
+    env['INPUT_' + name.toUpperCase()]?.trim() ||
+    fallback
+  );
+}
+
+export function httpUrl(value, name, { allowQuery = false } = {}) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {}
+  if (
+    !/^https?:\/\//i.test(value) ||
+    !url ||
+    url.username ||
+    url.password ||
+    /[\r\n\0]/.test(value) ||
+    (!allowQuery && /[?#]/.test(value))
+  ) {
+    throw new Error(
+      `${name} must be an HTTP(S) URL without credentials${allowQuery ? '' : ', a query, or a fragment'}.`,
+    );
+  }
+  return url;
+}
+
+function number(value, name, min = 1, max = Number.MAX_SAFE_INTEGER) {
+  const parsed = Number(value);
+  if (
+    !/^\d+$/.test(value) ||
+    !Number.isSafeInteger(parsed) ||
+    parsed < min ||
+    parsed > max
+  )
+    throw new Error(`${name} must be an integer between ${min} and ${max}.`);
+  return parsed;
+}
+
+function flag(value, name) {
+  if (value === 'true' || value === 'false') return value === 'true';
+  throw new Error(`${name} must be true or false.`);
+}
+
+export async function parseGitHubEvent(env) {
+  if (!env.GITHUB_EVENT_PATH) throw new Error('GITHUB_EVENT_PATH is required.');
+  const payload = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, 'utf8'));
+  let commentPreview;
+  if (env.GITHUB_EVENT_NAME === 'issue_comment') {
+    if (payload.issue?.pull_request)
+      return {
+        skipped: true,
+        reason: 'This comment belongs to a pull request.',
+      };
+    const command = input(env, 'trigger-command', '/rca');
+    const firstLine = payload.comment?.body?.trim().split(/\r?\n/, 1)[0] ?? '';
+    const [trigger, argument, ...extra] = firstLine.split(/\s+/);
+    if (trigger !== command)
+      return {
+        skipped: true,
+        reason: 'The comment did not match the trigger command.',
+      };
+    const allowed = input(env, 'allowed-associations', defaultAssociations)
+      .split(',')
+      .map((item) => item.trim().toUpperCase());
+    if (!allowed.includes(payload.comment?.author_association))
+      return {
+        skipped: true,
+        reason: 'The commenter is outside allowed-associations.',
+      };
+    if (extra.length)
+      throw new Error('Use the trigger command with at most one preview URL.');
+    if (argument)
+      commentPreview = httpUrl(argument, 'Comment preview URL', {
+        allowQuery: true,
+      }).href;
+  }
+
+  const repository = payload.repository ?? {};
+  const repo = env.GITHUB_REPOSITORY || repository.full_name;
+  if (
+    !/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/.test(repo ?? '') ||
+    /\/\.{1,2}$/.test(repo)
+  )
+    throw new Error('GITHUB_REPOSITORY must be an owner/repository pair.');
+  const issueNumber = number(
+    input(env, 'issue-number') || String(payload.issue?.number ?? ''),
+    'issue-number',
+  );
+  if (
+    env.GITHUB_EVENT_NAME === 'issue_comment' &&
+    issueNumber !== payload.issue?.number
+  )
+    throw new Error(
+      'issue-number must match the issue that triggered the comment.',
+    );
+  const rawPreview = input(env, 'preview-url');
+  const previewUrl = rawPreview
+    ? httpUrl(rawPreview, 'preview-url', { allowQuery: true }).href
+    : commentPreview;
+  const upload = input(env, 'upload-artifacts', 'auto');
+  return {
+    skipped: false,
+    repository,
+    repo,
+    issue: payload.issue?.number === issueNumber ? payload.issue : undefined,
+    issueNumber,
+    previewUrl,
+    shouldUploadArtifacts:
+      upload === 'auto'
+        ? repository.private === true
+        : flag(upload, 'upload-artifacts'),
+    postComment: flag(input(env, 'post-comment', 'true'), 'post-comment'),
+  };
+}
+
+function gitRevision(cwd, ...args) {
+  try {
+    return execFileSync('git', args, {
+      cwd,
+      timeout: 5_000,
+      encoding: 'utf8',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+export function buildAnalysis(event, issue, env) {
+  const { repo, repository, issueNumber, previewUrl } = event;
+  const agent = input(env, 'agent', 'claude');
+  if (!Object.hasOwn(providers, agent))
+    throw new Error('agent must be claude or codex.');
+  const apiKey = input(env, 'api-key');
+  const model = input(env, 'model');
+  if (!apiKey || /[\r\n\0]/.test(apiKey))
+    throw new Error(`Set api-key to the API key for ${agent}.`);
+  if (!model || model.length > 1000 || /[\r\n\0]/.test(model))
+    throw new Error(`Set model to a valid model ID for ${agent}.`);
+  const { prefix, url } = providers[agent];
+  const baseUrl = input(env, 'base-url', url);
+  httpUrl(baseUrl, 'base-url');
+  const effort = input(env, 'codex-effort');
+  if (
+    effort &&
+    (agent !== 'codex' || !['low', 'medium', 'high', 'xhigh'].includes(effort))
+  )
+    throw new Error(
+      'codex-effort requires agent: codex and must be low, medium, high, or xhigh.',
+    );
+
+  const timeoutMs = number(
+    input(env, 'timeout-ms', '900000'),
+    'timeout-ms',
+    60_000,
+    2_147_483_647,
+  );
+  const toolCalls = number(
+    input(env, 'max-tool-calls', '400'),
+    'max-tool-calls',
+  );
+  const config = {
+    BUG_RCA_DOCKER_MODE: 'local',
+    BUG_RCA_ACPX_IMAGE: input(
+      env,
+      'sandbox-image',
+      'ghcr.io/yohann-li/bug-rca-sandbox:acpx',
+    ),
+    BUG_RCA_AGENT: agent,
+    [prefix + '_API_KEY']: apiKey,
+    [prefix + '_BASE_URL']: baseUrl,
+    [prefix + '_MODEL']: model,
+    BUG_RCA_TIMEOUT_MS: String(timeoutMs),
+    BUG_RCA_MAX_TOOL_CALLS: String(toolCalls),
+    ...(effort ? { BUG_RCA_CODEX_EFFORT: effort } : {}),
+  };
+  for (const key of [
+    'BUG_RCA_SANDBOX_MEMORY',
+    'BUG_RCA_SANDBOX_CPUS',
+    'BUG_RCA_MIN_FREE_GB',
+  ]) {
+    if (env[key] !== undefined) config[key] = env[key];
+  }
+  const workspace = path.resolve(env.GITHUB_WORKSPACE || '.');
+  const profiles = input(env, 'project-profiles-dir');
+  if (profiles)
+    config.BUG_RCA_PROJECT_PROFILES_DIR = path.resolve(workspace, profiles);
+
+  const namedBranch =
+    !env.GITHUB_REF || env.GITHUB_REF_TYPE === 'branch'
+      ? env.GITHUB_REF_NAME
+      : undefined;
+  const branch = env.GITHUB_REF?.startsWith('refs/heads/')
+    ? env.GITHUB_REF.slice('refs/heads/'.length)
+    : namedBranch || repository.default_branch;
+  const baseSha = env.GITHUB_SHA || gitRevision(workspace, 'rev-parse', 'HEAD');
+  if (
+    !/^[a-z0-9][a-z0-9._/-]{0,255}$/i.test(branch ?? '') ||
+    branch.includes('..') ||
+    branch.includes('//')
+  )
+    throw new Error('Set the workflow ref to an available Git branch.');
+  if (!/^[a-f0-9]{40}$/.test(baseSha))
+    throw new Error(
+      'A full commit SHA is required. Check out the workflow branch or set GITHUB_SHA.',
+    );
+  const [owner, repoName] = repo.split('/');
+  const localRoot = gitRevision(workspace, 'rev-parse', '--show-toplevel');
+  const useCheckout =
+    localRoot &&
+    path.resolve(localRoot) === workspace &&
+    gitRevision(workspace, 'rev-parse', 'HEAD') === baseSha &&
+    gitRevision(workspace, 'rev-parse', '--verify', 'refs/heads/' + branch) ===
+      baseSha &&
+    gitRevision(workspace, 'rev-parse', '--is-shallow-repository') === 'false';
+  if (!useCheckout && repository.private === true)
+    throw new Error(
+      'Private repositories require a full checkout of the workflow branch (actions/checkout with fetch-depth: 0).',
+    );
+  const server = httpUrl(
+    env.GITHUB_SERVER_URL || 'https://github.com',
+    'GITHUB_SERVER_URL',
+  );
+  if (server.protocol !== 'https:' || server.pathname !== '/')
+    throw new Error('GITHUB_SERVER_URL must be an HTTPS origin.');
+  const gitUrl = useCheckout
+    ? workspace
+    : new URL(`/${owner}/${repoName}.git`, server).href;
+  if (gitUrl.length > 2048 || /[\u0000-\u001f\u007f]/.test(gitUrl))
+    throw new Error('The repository location is invalid.');
+
+  if (
+    typeof issue?.title !== 'string' ||
+    !issue.title.trim() ||
+    issue.title.length > 500
+  )
+    throw new Error('The issue must have a title of at most 500 characters.');
+  if (
+    issue.body != null &&
+    (typeof issue.body !== 'string' || issue.body.length > 200_000)
+  )
+    throw new Error(
+      'The issue body must be text of at most 200,000 characters.',
+    );
+  const repoKey =
+    repoName
+      .replace(/[^A-Za-z0-9_-]/g, '-')
+      .replace(/^[^A-Za-z0-9]+/, '')
+      .slice(0, 64) || 'repo';
+  return {
+    config,
+    analysisInput: {
+      bugSnapshot: {
+        bugId: `${repo}#${issueNumber}`,
+        serialNumber: String(issueNumber),
+        subject: issue.title.trim(),
+        descriptionText: issue.body ?? '',
+        ...(previewUrl
+          ? { observedBehavior: `Preview URL: ${previewUrl}` }
+          : {}),
+      },
+      repository: { repoKey, gitUrl, branch, baseSha },
+      executionPolicy: {
+        enforcement: 'recorded',
+        maxCheckMs: Math.min(timeoutMs, 120_000),
+      },
+    },
+  };
+}

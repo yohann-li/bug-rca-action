@@ -1,0 +1,125 @@
+name: 'Bug RCA (Evidence-Gated)'
+description: 'Auto-reproduce and root-cause bugs in an isolated sandbox using your own LLM (Claude Code or Codex) with Playwright traces and deterministic verification receipts.'
+branding:
+  icon: 'search'
+  color: 'blue'
+inputs:
+  agent:
+    description: 'ACP agent (claude or codex).'
+    required: false
+    default: 'claude'
+  api-key:
+    description: 'API key for the selected provider.'
+    required: true
+  model:
+    description: 'Model ID for the selected provider.'
+    required: true
+  base-url:
+    description: 'Explicit provider endpoint. Defaults to the selected provider’s official API.'
+    required: false
+  codex-effort:
+    description: 'Codex reasoning effort (low, medium, high, or xhigh).'
+    required: false
+  github-token:
+    description: 'Token with issue access, including issues: write when posting.'
+    required: false
+    default: '${{ github.token }}'
+  issue-number:
+    description: 'Target issue number. Defaults to the issue from the event.'
+    required: false
+  trigger-command:
+    description: 'Command that starts an issue comment investigation.'
+    required: false
+    default: '/rca'
+  allowed-associations:
+    description: 'Comma-separated GitHub author associations allowed to trigger runs.'
+    required: false
+    default: 'OWNER,MEMBER,COLLABORATOR'
+  preview-url:
+    description: 'HTTP(S) preview URL to include in the investigation.'
+    required: false
+  sandbox-image:
+    description: 'Docker image with the RCA sandbox runtime.'
+    required: false
+    default: 'ghcr.io/yohann-li/bug-rca-sandbox:acpx'
+  project-profiles-dir:
+    description: 'Directory containing explicit project profiles, relative to the checkout.'
+    required: false
+  timeout-ms:
+    description: 'Maximum investigation time in milliseconds.'
+    required: false
+    default: '900000'
+  max-tool-calls:
+    description: 'Maximum tool calls across all investigation sessions.'
+    required: false
+    default: '400'
+  upload-artifacts:
+    description: 'Upload the archive and replay (auto, true, or false).'
+    required: false
+    default: 'auto'
+  post-comment:
+    description: 'Post a redacted report to the issue (true or false).'
+    required: false
+    default: 'true'
+  core-package-path:
+    description: 'Built core package directory or entry file, relative to the checkout.'
+    required: false
+outputs:
+  run-id:
+    description: 'Core investigation ID.'
+    value: ${{ steps.rca.outputs.run-id }}
+  status:
+    description: 'Core run status, or skipped.'
+    value: ${{ steps.rca.outputs.status }}
+  stop-reason:
+    description: 'Core stop reason, when present.'
+    value: ${{ steps.rca.outputs.stop-reason }}
+  report-path:
+    description: 'Path to the archived Markdown report, when present.'
+    value: ${{ steps.rca.outputs.report-path }}
+  archive-dir:
+    description: 'Path to the archived run, when present.'
+    value: ${{ steps.rca.outputs.archive-dir }}
+  replay-dir:
+    description: 'Path to the acpx Replay Viewer directory, when present.'
+    value: ${{ steps.rca.outputs.replay-dir }}
+  should-upload-artifacts:
+    description: 'Whether the Action should upload the existing run artifacts.'
+    value: ${{ steps.rca.outputs.should-upload-artifacts }}
+  skipped:
+    description: 'Whether the Action skipped the event.'
+    value: ${{ steps.rca.outputs.skipped }}
+runs:
+  using: 'composite'
+  steps:
+    - name: Run Bug RCA
+      id: rca
+      shell: bash
+      run: node "${{ github.action_path }}/src/main.mjs"
+      env:
+        INPUT_AGENT: ${{ inputs.agent }}
+        INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_BASE_URL: ${{ inputs.base-url }}
+        INPUT_CODEX_EFFORT: ${{ inputs.codex-effort }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_ISSUE_NUMBER: ${{ inputs.issue-number }}
+        INPUT_TRIGGER_COMMAND: ${{ inputs.trigger-command }}
+        INPUT_ALLOWED_ASSOCIATIONS: ${{ inputs.allowed-associations }}
+        INPUT_PREVIEW_URL: ${{ inputs.preview-url }}
+        INPUT_SANDBOX_IMAGE: ${{ inputs.sandbox-image }}
+        INPUT_PROJECT_PROFILES_DIR: ${{ inputs.project-profiles-dir }}
+        INPUT_TIMEOUT_MS: ${{ inputs.timeout-ms }}
+        INPUT_MAX_TOOL_CALLS: ${{ inputs.max-tool-calls }}
+        INPUT_UPLOAD_ARTIFACTS: ${{ inputs.upload-artifacts }}
+        INPUT_POST_COMMENT: ${{ inputs.post-comment }}
+        INPUT_CORE_PACKAGE_PATH: ${{ inputs.core-package-path }}
+    - name: Upload Bug RCA artifacts
+      if: ${{ always() && steps.rca.outputs.should-upload-artifacts == 'true' && steps.rca.outputs.skipped != 'true' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: bug-rca-${{ steps.rca.outputs.run-id }}
+        path: |
+          ${{ steps.rca.outputs.archive-dir }}
+          ${{ steps.rca.outputs.replay-dir }}
+        if-no-files-found: error

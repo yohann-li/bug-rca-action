@@ -1,0 +1,11 @@
+{
+  "name": "bug-rca-acpx-runtime",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "acpx": "latest",
+    "@agentclientprotocol/claude-agent-acp": "0.100.0",
+    "@agentclientprotocol/codex-acp": "1.1.5",
+    "@openai/codex": "0.144.6"
+  }
+}
