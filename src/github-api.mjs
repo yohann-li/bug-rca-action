@@ -1,4 +1,5 @@
 import { httpUrl } from './github-event.mjs';
+import { stateBranch } from './github-subscription-store.mjs';
 
 export function createGitHubApi({
   baseUrl = 'https://api.github.com',
@@ -25,23 +26,20 @@ export function createGitHubApi({
     throw new Error('Invalid GitHub API timeout.');
   if (token && /[\r\n\0]/.test(token)) throw new Error('Invalid github-token.');
 
-  async function request(method, issue, comment) {
-    if (!Number.isSafeInteger(issue) || issue < 1)
-      throw new Error('Invalid GitHub issue number.');
+  async function request(method, route, { body, version, ref } = {}) {
     const url = new URL(base);
-    url.pathname = `${base.pathname.replace(/\/$/, '')}/repos/${repo}/issues/${issue}${method === 'POST' ? '/comments' : ''}`;
+    url.pathname = `${base.pathname.replace(/\/$/, '')}/repos/${repo}${route}`;
+    if (ref) url.searchParams.set('ref', ref);
     const headers = {
       accept: 'application/vnd.github+json',
-      'x-github-api-version': '2022-11-28',
+      'x-github-api-version': version ?? '2022-11-28',
       ...(token ? { authorization: `Bearer ${token}` } : {}),
     };
-    if (method === 'POST') {
-      if (!token)
-        throw new Error(
-          'Set github-token with issues: write to post a comment.',
-        );
-      headers['content-type'] = 'application/json';
-    }
+    if (method !== 'GET' && !token)
+      throw new Error(
+        'Set github-token with permission to update the repository.',
+      );
+    if (body !== undefined) headers['content-type'] = 'application/json';
     let response;
     try {
       response = await fetchImpl(url, {
@@ -49,9 +47,7 @@ export function createGitHubApi({
         headers,
         redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),
-        ...(method === 'POST'
-          ? { body: JSON.stringify({ body: comment }) }
-          : {}),
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       });
     } catch (error) {
       const reason =
@@ -62,22 +58,80 @@ export function createGitHubApi({
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      throw new Error(
-        `GitHub API ${method} returned HTTP ${response.status}. Check the issue number and token permissions.`,
+      throw Object.assign(
+        new Error(
+          `GitHub API ${method} returned HTTP ${response.status}. Check the issue number and token permissions.`,
+        ),
+        { status: response.status },
       );
     }
     if (method === 'GET') {
       try {
         return await response.json();
       } catch {
-        throw new Error('GitHub API returned an invalid issue response.');
+        throw new Error('GitHub API returned invalid JSON.');
       }
     }
     await response.body?.cancel().catch(() => {});
   }
 
+  function issuePath(issue) {
+    if (!Number.isSafeInteger(issue) || issue < 1)
+      throw new Error('Invalid GitHub issue number.');
+    return `/issues/${issue}`;
+  }
+  const fieldApi = { version: '2026-03-10' };
   return {
-    getIssue: (issue) => request('GET', issue),
-    postComment: (issue, body) => request('POST', issue, body),
+    getRepository: () => request('GET', ''),
+    getUserPermission: (login) =>
+      request('GET', `/collaborators/${encodeURIComponent(login)}/permission`),
+    getIssue: (issue) => request('GET', issuePath(issue)),
+    postComment: (issue, body) =>
+      request('POST', issuePath(issue) + '/comments', { body: { body } }),
+    async claimFieldSelection(issue, { fieldId, valueId }) {
+      issuePath(issue);
+      const route = `/contents/requests/${issue}/${fieldId}-${valueId}.json`;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await request('PUT', route, {
+            body: {
+              branch: stateBranch,
+              message: 'Record Bug RCA Issue field request',
+              content: Buffer.from('{}\n').toString('base64'),
+            },
+          });
+          return true;
+        } catch (error) {
+          if (![409, 422].includes(error.status)) throw error;
+          try {
+            await request('GET', route, { ref: stateBranch });
+            return false;
+          } catch (readError) {
+            if (readError.status !== 404) throw readError;
+            if (error.status !== 409 || attempt === 2) throw error;
+          }
+        }
+      }
+    },
+    async clearFieldSelection(issue, { fieldId, optionId }) {
+      const route = issuePath(issue) + '/issue-field-values';
+      const fields = await request('GET', route, fieldApi);
+      if (
+        !fields.some(
+          (field) =>
+            field.issue_field_id === fieldId &&
+            field.data_type === 'single_select' &&
+            field.single_select_option?.id === optionId,
+        )
+      )
+        return false;
+      try {
+        await request('DELETE', `${route}/${fieldId}`, fieldApi);
+        return true;
+      } catch (error) {
+        if (error.status !== 404) throw error;
+        return false;
+      }
+    },
   };
 }

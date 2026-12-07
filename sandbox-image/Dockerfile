@@ -14,13 +14,14 @@ RUN test -n "$CLAUDE_CODE_VERSION" && test -n "$PLAYWRIGHT_MCP_VERSION" && test 
 
 RUN sed -i "s@http://deb.debian.org@${DEBIAN_MIRROR}@g" /etc/apt/sources.list.d/debian.sources \
  && apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update \
- && apt-get install -y --no-install-recommends git openssh-client netcat-openbsd ca-certificates curl jq procps ripgrep tini util-linux \
+ && apt-get install -y --no-install-recommends git openssh-client netcat-openbsd ca-certificates curl jq procps ripgrep tini util-linux bubblewrap \
  && rm -rf /var/lib/apt/lists/*
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 # pnpm 用 corepack 固定版本；COREPACK_HOME 放在镜像层：运行时 /home/node 是空 tmpfs，根文件系统只读
 ENV COREPACK_HOME=/opt/corepack COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 COPY acpx/package.json acpx/package-lock.json /opt/rca/acpx/
+ARG RCA_INSTALL_CHROMIUM=1
 ARG ACPX_REFRESH
 RUN test -n "$ACPX_REFRESH" \
       || { echo '缺少 ACPX_REFRESH：请用 build-remote.sh 刷新 acpx 版本' >&2; exit 1; }; \
@@ -35,7 +36,7 @@ RUN test -n "$ACPX_REFRESH" \
  && codex --version \
  && test "$(claude --version | cut -d' ' -f1)" = "$CLAUDE_CODE_VERSION" \
  && node -e 'const path = require("node:path"); const mcp = require.resolve("@playwright/mcp", { paths: ["/opt/rca/acpx"] }); const browser = require.resolve("playwright/package.json", { paths: [path.dirname(mcp)] }); if (require(browser).version !== process.argv[1]) throw Error("Playwright MCP and Chromium installer use different Playwright versions");' "$PLAYWRIGHT_VERSION" \
- && /opt/rca/acpx/node_modules/.bin/playwright install --with-deps chromium \
+ && { test "$RCA_INSTALL_CHROMIUM" = 0 || /opt/rca/acpx/node_modules/.bin/playwright install --with-deps chromium; } \
  && chmod -R a+rX /opt/rca/acpx \
  && npm cache clean --cache /tmp/rca-acpx-npm-cache --force
 

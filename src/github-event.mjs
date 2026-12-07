@@ -3,6 +3,17 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const defaultAssociations = 'OWNER,MEMBER,COLLABORATOR';
+
+export const rcaFieldName = '运行 RCA';
+export const rcaFieldOption = 'Codex';
+
+export function subscriptionWorkflow(repo, env) {
+  const ref = env.GITHUB_WORKFLOW_REF ?? '';
+  if (!ref.toLowerCase().startsWith(repo.toLowerCase() + '/')) return undefined;
+  return /^(\.github\/workflows\/[\w.-]+\.ya?ml)@refs\//.exec(
+    ref.slice(repo.length + 1),
+  )?.[1];
+}
 const providers = {
   claude: { prefix: 'BUG_RCA_CLAUDE', url: 'https://api.anthropic.com' },
   codex: { prefix: 'BUG_RCA_OPENAI', url: 'https://api.openai.com/v1' },
@@ -56,6 +67,44 @@ function flag(value, name) {
 export async function parseGitHubEvent(env) {
   if (!env.GITHUB_EVENT_PATH) throw new Error('GITHUB_EVENT_PATH is required.');
   const payload = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, 'utf8'));
+  const subscription = input(env, 'auth-mode') === 'codex-subscription';
+  let selection;
+  if (
+    env.GITHUB_EVENT_NAME === 'issues' &&
+    (subscription || ['field_added', 'field_removed'].includes(payload.action))
+  ) {
+    const field = payload.issue_field;
+    const value = payload.issue_field_value;
+    if (
+      !subscription ||
+      payload.action !== 'field_added' ||
+      payload.issue?.pull_request ||
+      field?.name !== rcaFieldName ||
+      field.field_type !== 'single_select' ||
+      !Number.isSafeInteger(field.id) ||
+      field.id < 1 ||
+      String(field.id) !== input(env, 'subscription-field-id') ||
+      !Number.isSafeInteger(value?.id) ||
+      value.id < 1 ||
+      !Number.isSafeInteger(value.value_id) ||
+      value.value_id < 1 ||
+      String(value.value_id) !== input(env, 'subscription-option-id') ||
+      (value.option &&
+        (value.option.id !== value.value_id ||
+          value.option.name !== rcaFieldOption)) ||
+      payload.changes?.issue_field_value?.from?.value_id === value.value_id
+    ) {
+      return {
+        skipped: true,
+        reason: 'No new Codex selection was set on the configured Issue field.',
+      };
+    }
+    selection = {
+      fieldId: field.id,
+      optionId: value.value_id,
+      valueId: value.id,
+    };
+  }
   let commentPreview;
   if (env.GITHUB_EVENT_NAME === 'issue_comment') {
     if (payload.issue?.pull_request)
@@ -99,11 +148,11 @@ export async function parseGitHubEvent(env) {
     'issue-number',
   );
   if (
-    env.GITHUB_EVENT_NAME === 'issue_comment' &&
+    (env.GITHUB_EVENT_NAME === 'issue_comment' || selection) &&
     issueNumber !== payload.issue?.number
   )
     throw new Error(
-      'issue-number must match the issue that triggered the comment.',
+      'issue-number must match the issue that triggered the workflow.',
     );
   const rawPreview = input(env, 'preview-url');
   const previewUrl = rawPreview
@@ -112,6 +161,13 @@ export async function parseGitHubEvent(env) {
   const upload = input(env, 'upload-artifacts', 'auto');
   return {
     skipped: false,
+    actor:
+      env.GITHUB_EVENT_NAME === 'issue_comment'
+        ? payload.comment?.user
+        : payload.sender,
+    sender: payload.sender,
+    selection,
+    eventAction: payload.action,
     repository,
     repo,
     issue: payload.issue?.number === issueNumber ? payload.issue : undefined,
@@ -141,14 +197,20 @@ function gitRevision(cwd, ...args) {
 
 export function buildAnalysis(event, issue, env) {
   const { repo, repository, issueNumber, previewUrl } = event;
-  const agent = input(env, 'agent', 'claude');
+  const agent = input(env, 'agent', 'codex');
   if (!Object.hasOwn(providers, agent))
     throw new Error('agent must be claude or codex.');
   const apiKey = input(env, 'api-key');
   const model = input(env, 'model');
-  if (!apiKey || /[\r\n\0]/.test(apiKey))
+  const subscription =
+    input(env, 'auth-mode', 'api-key') === 'codex-subscription';
+  if (!subscription && (!apiKey || /[\r\n\0]/.test(apiKey)))
     throw new Error(`Set api-key to the API key for ${agent}.`);
-  if (!model || model.length > 1000 || /[\r\n\0]/.test(model))
+  if (
+    (!model && !subscription) ||
+    model.length > 1000 ||
+    /[\r\n\0]/.test(model)
+  )
     throw new Error(`Set model to a valid model ID for ${agent}.`);
   const { prefix, url } = providers[agent];
   const baseUrl = input(env, 'base-url', url);
@@ -180,9 +242,10 @@ export function buildAnalysis(event, issue, env) {
       'ghcr.io/yohann-li/bug-rca-sandbox:acpx',
     ),
     BUG_RCA_AGENT: agent,
-    [prefix + '_API_KEY']: apiKey,
-    [prefix + '_BASE_URL']: baseUrl,
-    [prefix + '_MODEL']: model,
+    ...(!subscription
+      ? { [prefix + '_API_KEY']: apiKey, [prefix + '_BASE_URL']: baseUrl }
+      : {}),
+    ...(model ? { [prefix + '_MODEL']: model } : {}),
     BUG_RCA_TIMEOUT_MS: String(timeoutMs),
     BUG_RCA_MAX_TOOL_CALLS: String(toolCalls),
     ...(effort ? { BUG_RCA_CODEX_EFFORT: effort } : {}),
@@ -194,6 +257,8 @@ export function buildAnalysis(event, issue, env) {
   ]) {
     if (env[key] !== undefined) config[key] = env[key];
   }
+  if (subscription && env.BUG_RCA_CODEX_APPARMOR_PROFILE === 'bug-rca-codex')
+    config.BUG_RCA_CODEX_APPARMOR_PROFILE = env.BUG_RCA_CODEX_APPARMOR_PROFILE;
   const workspace = path.resolve(env.GITHUB_WORKSPACE || '.');
   const profiles = input(env, 'project-profiles-dir');
   if (profiles)
@@ -260,6 +325,18 @@ export function buildAnalysis(event, issue, env) {
       .replace(/[^A-Za-z0-9_-]/g, '-')
       .replace(/^[^A-Za-z0-9]+/, '')
       .slice(0, 64) || 'repo';
+  const issueText = issue.body ?? '';
+  const workflow = subscription ? subscriptionWorkflow(repo, env) : undefined;
+  const descriptionText = subscription
+    ? [
+        'GitHub Action execution context:',
+        `This investigation was started by issues.field_added in ${workflow ?? 'the GitHub Actions workflow'} and runs in the Bug RCA Action using the official Codex CLI subscription. Its result callback is a GitHub Issue comment on this Issue.`,
+        'If the Issue asks about the subscription runner or result callback, use this workflow and its Bug RCA Action step as the entry point. The checked-out repository is the investigation target. Use its application code only where it relates to the behavior described in the Issue.',
+        '',
+        'Issue description:',
+        issueText,
+      ].join('\n')
+    : issueText;
   return {
     config,
     analysisInput: {
@@ -267,7 +344,7 @@ export function buildAnalysis(event, issue, env) {
         bugId: `${repo}#${issueNumber}`,
         serialNumber: String(issueNumber),
         subject: issue.title.trim(),
-        descriptionText: issue.body ?? '',
+        descriptionText,
         ...(previewUrl
           ? { observedBehavior: `Preview URL: ${previewUrl}` }
           : {}),

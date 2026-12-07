@@ -128,29 +128,35 @@ test('extracts a validated preview URL from the comment, with input taking prece
   }
 });
 
-test('builds isolated Claude and Codex BYOK configuration', async (t) => {
+test('builds isolated Codex and Claude BYOK configuration', async (t) => {
   const { env } = await fixture(t);
   const event = await parseGitHubEvent(env);
   const { config, analysisInput } = buildAnalysis(event, issue, env);
   assert.equal(config.BUG_RCA_DOCKER_MODE, 'local');
-  assert.equal(config.BUG_RCA_AGENT, 'claude');
-  assert.equal(config.BUG_RCA_CLAUDE_API_KEY, env.INPUT_API_KEY);
-  assert.equal(config.BUG_RCA_CLAUDE_BASE_URL, 'https://api.anthropic.com');
-  assert.equal(config.BUG_RCA_CLAUDE_MODEL, 'test-model');
+  assert.equal(config.BUG_RCA_AGENT, 'codex');
+  assert.equal(config.BUG_RCA_OPENAI_API_KEY, env.INPUT_API_KEY);
+  assert.equal(config.BUG_RCA_OPENAI_BASE_URL, 'https://api.openai.com/v1');
+  assert.equal(config.BUG_RCA_OPENAI_MODEL, 'test-model');
+  assert.equal(config.BUG_RCA_CLAUDE_API_KEY, undefined);
   assert.deepEqual(analysisInput.repository, {
     repoKey: 'test-repo',
     gitUrl: 'https://github.com/test-owner/test-repo.git',
     branch: 'main',
     baseSha: env.GITHUB_SHA,
   });
-  const codex = { ...env, INPUT_AGENT: 'codex', INPUT_CODEX_EFFORT: 'high' };
-  const values = buildAnalysis(event, issue, codex).config;
-  assert.equal(values.BUG_RCA_OPENAI_API_KEY, env.INPUT_API_KEY);
-  assert.equal(values.BUG_RCA_OPENAI_BASE_URL, 'https://api.openai.com/v1');
-  assert.equal(values.BUG_RCA_OPENAI_MODEL, 'test-model');
-  assert.equal(values.BUG_RCA_CODEX_EFFORT, 'high');
-  assert.equal(values.BUG_RCA_CLAUDE_API_KEY, undefined);
-  for (const settings of [env, codex]) {
+  const codexHigh = { ...env, INPUT_CODEX_EFFORT: 'high' };
+  assert.equal(
+    buildAnalysis(event, issue, codexHigh).config.BUG_RCA_CODEX_EFFORT,
+    'high',
+  );
+  const claude = { ...env, INPUT_AGENT: 'claude' };
+  const values = buildAnalysis(event, issue, claude).config;
+  assert.equal(values.BUG_RCA_AGENT, 'claude');
+  assert.equal(values.BUG_RCA_CLAUDE_API_KEY, env.INPUT_API_KEY);
+  assert.equal(values.BUG_RCA_CLAUDE_BASE_URL, 'https://api.anthropic.com');
+  assert.equal(values.BUG_RCA_CLAUDE_MODEL, 'test-model');
+  assert.equal(values.BUG_RCA_OPENAI_API_KEY, undefined);
+  for (const settings of [env, claude]) {
     assert.throws(
       () => buildAnalysis(event, issue, { ...settings, INPUT_API_KEY: '' }),
       /api-key/,
@@ -173,7 +179,12 @@ test('builds isolated Claude and Codex BYOK configuration', async (t) => {
     /agent must be/,
   );
   assert.throws(
-    () => buildAnalysis(event, issue, { ...codex, INPUT_CODEX_EFFORT: 'max' }),
+    () => buildAnalysis(event, issue, { ...env, INPUT_CODEX_EFFORT: 'max' }),
+    /codex-effort/,
+  );
+  assert.throws(
+    () =>
+      buildAnalysis(event, issue, { ...claude, INPUT_CODEX_EFFORT: 'medium' }),
     /codex-effort/,
   );
 });

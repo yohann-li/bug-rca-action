@@ -12,8 +12,8 @@ on:
       agent:
         description: Investigation agent
         type: choice
-        default: claude
-        options: [claude, codex]
+        default: codex
+        options: [codex, claude]
 
 permissions:
   contents: read
@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      RCA_AGENT: ${{ inputs.agent || vars.BUG_RCA_AGENT || 'claude' }}
+      RCA_AGENT: ${{ inputs.agent || vars.BUG_RCA_AGENT || 'codex' }}
     steps:
       - uses: actions/checkout@v4
         with:

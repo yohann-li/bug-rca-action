@@ -9,7 +9,6 @@ Run these commands from the source repository root. The npm commands use your re
 ```bash
 npm ci
 npm run verify
-node --test github-action/src/action.test.mjs
 
 release="$(mktemp -d)"
 pack="$(mktemp -d)"
@@ -33,7 +32,7 @@ cp "$pack"/bug-rca-core-*.tgz "$release/vendor/core.tgz"
   rm core.tgz package.json package-lock.json node_modules/.package-lock.json
 )
 
-node --test "$release/src/action.test.mjs"
+node --test "$release/src/action.test.mjs" "$release/src/subscription.test.mjs"
 printf 'Release files staged at %s\n' "$release"
 ```
 
@@ -68,3 +67,17 @@ git push origin refs/tags/v1
 ```
 
 For each subsequent release, rebuild the staged dependencies and the sandbox image, verify the Action, and publish a new version tag before updating the major tag.
+
+## Verify Codex subscription mode in a private repository
+
+With an authorized private test repository that contains the source checkout on its default branch, start the wizard locally with Node.js 24, an authenticated `gh` command, and the official `codex` CLI.
+
+```sh
+node github-action/setup/install.mjs --repo OWNER/PRIVATE-TEST-REPO --source-checkout --verify-issue ISSUE_NUMBER --verify-refresh
+```
+
+The hosted runner builds the core and sandbox from this checkout. The wizard sets **Codex** twice in sequence through the Issue field API on the specified open Issue. It creates a private verification Issue if you omit `--verify-issue`. Test setup ages the first login’s refresh timestamp so the official CLI can refresh it during the first job. The wizard checks the bot replies, field resets and successive login revisions. The first job must save a refresh, and the second must complete with the same managed login. For sidebar acceptance, select **Codex** on the configured Issue, wait for the field to clear and the reply to appear, then repeat from the same dropdown. Check that clearing the field produced no extra investigation. The wizard’s JSON summary contains the runner type, counts and booleans. Keep the preceding private Issue and workflow links inside the test team.
+
+For a private test repository with its own source tree, supply `--source-bundle FILE` in place of `--source-checkout`. The gzip archive must contain the Bug RCA workspace build files, core sources, Action and sandbox image context at its root. The wizard uploads the archive to the draft release and pins its SHA-256 in the workflow. The runner investigates the selected repository with that pinned Action build.
+
+The public Marketplace repository is the release destination. Publish the compatible sandbox image and pin the Action release only after private acceptance.
