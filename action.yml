@@ -1,5 +1,5 @@
 name: 'Bug RCA (Evidence-Gated)'
-description: 'Auto-reproduce and root-cause bugs in an isolated sandbox using your own LLM (Claude Code or Codex) with Playwright traces and deterministic verification receipts.'
+description: 'Evidence-gated Bug RCA in an isolated Docker sandbox using Codex or Claude with verified receipts and Git source links.'
 branding:
   icon: 'search'
   color: 'blue'
