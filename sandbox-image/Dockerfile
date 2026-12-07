@@ -1,16 +1,14 @@
 # 缺陷归因一次性沙箱镜像（方案第 5.3 版 §5.2）。在 mt 上由 build-remote.sh 构建，不在本机构建。
 FROM node:24-bookworm-slim
 
-# CLI 和浏览器工具版本由 build-remote.sh 以 --build-arg 传入
-ARG CLAUDE_CODE_VERSION
+# 浏览器工具版本由 build-remote.sh 以 --build-arg 传入；AI/LLM、ACP 与 MCP SDK 依赖均跟随最新正式版
 ARG PLAYWRIGHT_MCP_VERSION
 ARG PLAYWRIGHT_VERSION
-ARG MCP_SDK_VERSION=1.32.2
 ARG PNPM_VERSION=11.7.0
 ARG DEBIAN_MIRROR=http://deb.debian.org
 
-RUN test -n "$CLAUDE_CODE_VERSION" && test -n "$PLAYWRIGHT_MCP_VERSION" && test -n "$PLAYWRIGHT_VERSION" \
- || { echo "缺少 CLAUDE_CODE_VERSION / PLAYWRIGHT_MCP_VERSION / PLAYWRIGHT_VERSION：请用 build-remote.sh 构建" >&2; exit 1; }
+RUN test -n "$PLAYWRIGHT_MCP_VERSION" && test -n "$PLAYWRIGHT_VERSION" \
+ || { echo "缺少 PLAYWRIGHT_MCP_VERSION / PLAYWRIGHT_VERSION：请用 build-remote.sh 构建" >&2; exit 1; }
 
 RUN sed -i "s@http://deb.debian.org@${DEBIAN_MIRROR}@g" /etc/apt/sources.list.d/debian.sources \
  && apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update \
@@ -27,14 +25,15 @@ RUN test -n "$ACPX_REFRESH" \
       || { echo '缺少 ACPX_REFRESH：请用 build-remote.sh 刷新 acpx 版本' >&2; exit 1; }; \
     npm install --prefix /opt/rca/acpx --package-lock-only --save-exact --ignore-scripts --prefer-online \
       --no-audit --no-fund --fetch-timeout=60000 --fetch-retries=1 --cache /tmp/rca-acpx-npm-cache \
-      acpx@latest "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" \
-      "@modelcontextprotocol/sdk@${MCP_SDK_VERSION}" "playwright@${PLAYWRIGHT_VERSION}" \
+      acpx@latest @agentclientprotocol/claude-agent-acp@latest @agentclientprotocol/codex-acp@latest \
+      @anthropic-ai/claude-code@latest @openai/codex@latest @modelcontextprotocol/sdk@latest \
+      "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "playwright@${PLAYWRIGHT_VERSION}" \
  && npm ci --prefix /opt/rca/acpx --no-audit --no-fund \
       --fetch-timeout=60000 --fetch-retries=1 --cache /tmp/rca-acpx-npm-cache \
  && ln -s /opt/rca/acpx/node_modules/.bin/claude /usr/local/bin/claude \
  && ln -s /opt/rca/acpx/node_modules/.bin/codex /usr/local/bin/codex \
  && codex --version \
- && test "$(claude --version | cut -d' ' -f1)" = "$CLAUDE_CODE_VERSION" \
+ && claude --version \
  && node -e 'const path = require("node:path"); const mcp = require.resolve("@playwright/mcp", { paths: ["/opt/rca/acpx"] }); const browser = require.resolve("playwright/package.json", { paths: [path.dirname(mcp)] }); if (require(browser).version !== process.argv[1]) throw Error("Playwright MCP and Chromium installer use different Playwright versions");' "$PLAYWRIGHT_VERSION" \
  && { test "$RCA_INSTALL_CHROMIUM" = 0 || /opt/rca/acpx/node_modules/.bin/playwright install --with-deps chromium; } \
  && chmod -R a+rX /opt/rca/acpx \

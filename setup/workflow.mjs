@@ -30,7 +30,6 @@ ${sourceBundle ? `        working-directory: ${bundleRoot}\n` : ''}        run: 
           npm run build
           docker build \\
             --build-arg "ACPX_REFRESH=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \\
-            --build-arg CLAUDE_CODE_VERSION=2.1.317 \\
             --build-arg PLAYWRIGHT_MCP_VERSION=0.0.83 \\
             --build-arg PLAYWRIGHT_VERSION=1.64.0-alpha-1790635538000 \\
             --build-arg RCA_INSTALL_CHROMIUM=0 \\
